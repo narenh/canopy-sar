@@ -2,6 +2,7 @@ mod ffi;
 mod pipeline;
 mod mux;
 mod render;
+mod server;
 mod session;
 mod source;
 
@@ -18,6 +19,21 @@ struct Cli { #[command(subcommand)] cmd: Cmd }
 enum Cmd {
     /// Print versions of the linked components.
     Version,
+    /// Run the HTTP server.
+    Serve {
+        /// Address and port to listen on. 32402 by default: Plex uses 32400, 32401 (local), 32410-32414 and 32600.
+        #[arg(long, env = "CANOPY_SAR_LISTEN", default_value = "0.0.0.0:32402")] listen: String,
+        /// The URL clients reach this server at (reported by /v1/identity), e.g. https://sar.example.net.
+        #[arg(long, env = "CANOPY_SAR_BASE_URL")] base_url: Option<String>,
+        /// Media server hosts this server may read from (repeat, or comma-separate; ".suffix" matches subdomains). Default: any.
+        #[arg(long = "allow-host", env = "CANOPY_SAR_ALLOW_HOSTS", value_delimiter = ',')] allow_hosts: Vec<String>,
+        /// Request-accepting threads (each response then streams on its own thread).
+        #[arg(long, default_value_t = 4)] threads: usize,
+        /// Rendered fragments kept per output for repeated and overlapping ranges.
+        #[arg(long, env = "CANOPY_SAR_FRAGMENT_CACHE", default_value_t = 6)] fragment_cache: usize,
+        /// Seconds an unused output (and the token it reads with) is kept.
+        #[arg(long, default_value_t = 900)] idle_secs: u64,
+    },
     /// Write one audio track's demuxed packets to a packet file (validation input for tools/aether-reference).
     DumpPackets { input: PathBuf, #[arg(long)] audio: usize, output: PathBuf },
     /// Compare two PCM record files: positions, then every 24-bit sample.
@@ -79,6 +95,9 @@ fn main() -> anyhow::Result<()> {
             println!("FFmpeg {}", ffi::version_string());
             println!("{}", render::truehd::TrueHDDecoder::version());
             println!("dsp backend {}", render::vdsp::BACKEND);
+        }
+        Cmd::Serve { listen, base_url, allow_hosts, threads, fragment_cache, idle_secs } => {
+            server::serve(server::Config { listen, base_url, allow_hosts, threads, fragment_cache, idle: std::time::Duration::from_secs(idle_secs) })?;
         }
         Cmd::DumpPackets { input, audio, output } => {
             let mut d = source::demux::Demuxer::open(Box::new(source::io::FileSource::open(&input)?), false)?;

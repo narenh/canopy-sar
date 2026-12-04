@@ -12,10 +12,14 @@ publish = false
 # decode is left out, as in the shipped TrueHD.xcframework.
 truehd-atmos-ffi = { git = "https://github.com/superuser404notfound/LibTrueHD", rev = "12b26e487a2ade918e53380d47f5727883fedafc" }
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 realfft = "3"
 log = "0.4"
 env_logger = "0.11"
+tiny_http = "0.12"
+ureq = "3"
+url = "2"
+serde_json = "1"
 
 [build-dependencies]
 bindgen = "0.72"
