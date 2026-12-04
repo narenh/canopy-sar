@@ -1,0 +1,7 @@
+target
+third_party
+tools
+.git
+*.mkv
+*.mp4
+.env
