@@ -1,6 +1,8 @@
 mod ffi;
 mod pipeline;
+mod mux;
 mod render;
+mod session;
 mod source;
 
 use anyhow::{Context, bail};
@@ -20,6 +22,16 @@ enum Cmd {
     DumpPackets { input: PathBuf, #[arg(long)] audio: usize, output: PathBuf },
     /// Compare two PCM record files: positions, then every 24-bit sample.
     ComparePcm { a: PathBuf, b: PathBuf, #[arg(long)] channels: usize },
+    /// Render a Matroska file to the fragmented MP4 the server serves.
+    Render {
+        input: PathBuf, output: PathBuf,
+        #[arg(long)] audio: usize,
+        #[arg(long, default_value = "7.1.4")] layout: String,
+        /// Render the fragments last to first (each one then starts from a seek).
+        #[arg(long)] reverse: bool,
+        /// Write the decision log here.
+        #[arg(long)] trace: Option<PathBuf>,
+    },
     /// Render a packet file to a PCM record file (validation).
     RenderPcm {
         input: PathBuf, output: PathBuf,
@@ -100,6 +112,31 @@ fn main() -> anyhow::Result<()> {
                 pa.len(), pb.len(), if pa == pb { "equal" } else { "DIFFER" }, sa.len() / 3, sb.len() / 3,
                 if pa == pb && sa == sb { "BIT-IDENTICAL" } else { "DIFFERENT" });
             if !(pa == pb && sa == sb) { std::process::exit(1); }
+        }
+        Cmd::Render { input, output, audio, layout, reverse, trace } => {
+            let layout = render::layout::Layout::parse(&layout).context("layout")?;
+            if let Some(t) = trace { render::trace::enable(Box::new(BufWriter::new(std::fs::File::create(t)?))); }
+            let started = std::time::Instant::now();
+            let mut s = session::Session::open(Box::new(source::io::FileSource::open(&input)?), audio, layout)?;
+            let plan = s.plan.clone();
+            eprintln!("{} {}, {} fragments, {} bytes, planned in {:.2} s", s.codec.name(), layout.name(),
+                plan.fragments.len(), plan.total_size, started.elapsed().as_secs_f64());
+            let mut f = std::fs::File::create(&output)?;
+            f.set_len(plan.total_size)?;
+            use std::io::{Seek, SeekFrom};
+            f.write_all(&plan.init.bytes)?; f.write_all(&plan.sidx)?;
+            let mut ks: Vec<usize> = (0..plan.fragments.len()).collect();
+            if reverse { ks.reverse(); }
+            let t = std::time::Instant::now();
+            for k in ks {
+                let b = s.render(k)?;
+                f.seek(SeekFrom::Start(plan.fragments[k].offset))?;
+                f.write_all(&b)?;
+            }
+            let secs = plan.duration_ns as f64 * 1e-9;
+            let el = t.elapsed().as_secs_f64();
+            render::trace::disable();
+            eprintln!("rendered {secs:.1} s in {el:.2} s: {:.1}x real time, {} decoder errors", secs / el, s.errors());
         }
         Cmd::RenderPcm { input, output, codec, layout, trace } => {
             let codec = pipeline::ObjectCodec::parse(&codec).context("codec: truehd or dtsx")?;

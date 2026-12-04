@@ -6,3 +6,4 @@
 #include <libavutil/opt.h>
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
+#include <libavutil/dovi_meta.h>

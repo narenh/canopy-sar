@@ -55,7 +55,12 @@ impl Drop for Demuxer {
 impl Demuxer {
     /// Opens and probes. `probe` false skips avformat_find_stream_info (the header is enough for
     /// Matroska and MP4).
-    pub fn open(src: Box<dyn ByteSource>, probe: bool) -> anyhow::Result<Self> {
+    pub fn open(src: Box<dyn ByteSource>, probe: bool) -> anyhow::Result<Self> { Self::open_with(src, probe, false) }
+
+    /// `noparse`: packets exactly as the container stores them. FFmpeg's TrueHD parser, which
+    /// Matroska enables, re-frames from the first major sync after a seek and stamps that access
+    /// unit with the PTS of the first (dropped) one, putting the audio up to ~100 ms late.
+    pub fn open_with(src: Box<dyn ByteSource>, probe: bool, noparse: bool) -> anyhow::Result<Self> {
         unsafe {
             let state = Box::into_raw(Box::new(IoState { src, pos: 0 }));
             const BUF: usize = 1 << 18;
@@ -64,6 +69,7 @@ impl Demuxer {
             let mut fmt = sys::avformat_alloc_context();
             (*fmt).pb = avio;
             (*fmt).flags |= sys::AVFMT_FLAG_CUSTOM_IO as i32;
+            if noparse { (*fmt).flags |= sys::AVFMT_FLAG_NOPARSE as i32; }
             let r = sys::avformat_open_input(&mut fmt, std::ptr::null(), std::ptr::null(), std::ptr::null_mut());
             let mut d = Demuxer { fmt, avio, state, pkt: sys::av_packet_alloc() };
             if r < 0 { d.fmt = std::ptr::null_mut(); bail!("avformat_open_input: {}", ffi::err_text(r)); }
@@ -105,8 +111,13 @@ impl Demuxer {
     }
 
     /// Seek so the next packets of `stream` start at or before `ts` (stream time base).
-    pub fn seek(&mut self, stream: usize, ts: i64) -> anyhow::Result<()> {
-        let r = unsafe { sys::av_seek_frame(self.fmt, stream as i32, ts, sys::AVSEEK_FLAG_BACKWARD as i32) };
+    pub fn seek(&mut self, stream: usize, ts: i64) -> anyhow::Result<()> { self.seek_flags(stream, ts, false) }
+
+    /// `any`: land on the index entry at or before `ts` without waiting for a keyframe of `stream`
+    /// (used to position another stream's reader by the video index).
+    pub fn seek_flags(&mut self, stream: usize, ts: i64, any: bool) -> anyhow::Result<()> {
+        let flags = sys::AVSEEK_FLAG_BACKWARD as i32 | if any { sys::AVSEEK_FLAG_ANY as i32 } else { 0 };
+        let r = unsafe { sys::av_seek_frame(self.fmt, stream as i32, ts, flags) };
         if r < 0 { bail!("av_seek_frame: {}", ffi::err_text(r)); }
         Ok(())
     }

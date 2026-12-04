@@ -5,7 +5,8 @@
 #
 # For each clip: dump the audio track's packets, render them with the Swift reference
 # (tools/aether-reference, built -O like a shipping AetherEngine) and with canopy-sar, in 7.1.4 and
-# 9.1.6, then compare the decision logs line by line and the 24-bit PCM byte by byte.
+# 9.1.6, then compare the decision logs line by line and the 24-bit PCM byte by byte. Then render the
+# clip to the served MP4 and compare the PCM track inside it against the Swift reference too.
 # macOS only. Clips and outputs go to $WORK (default: a temp dir), never the repo.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,6 +29,13 @@ for spec in "$@"; do
     else t="DECISIONS DIFFER"; status=1; fi
     r="$("$SAR" compare-pcm "$WORK/$name.$layout.swift.pcmrec" "$WORK/$name.$layout.rust.pcmrec" --channels "$ch")" || status=1
     echo "$name $codec $layout: $t; $r"
+    # The same track through the MP4 the server produces (rendered in one pass).
+    order=$([ "$layout" = 9.1.6 ] && echo "" || echo 0,1,2,3,6,7,4,5,8,9,10,11)
+    "$SAR" render "$clip" "$WORK/$name.$layout.mp4" --audio "$index" --layout "$layout" 2>/dev/null
+    python3 "$ROOT/tools/mp4-pcm.py" "$WORK/$name.$layout.mp4" "$WORK/$name.$layout.mp4.pcmrec" "$ch" $order
+    m="$(python3 "$ROOT/tools/compare-span.py" "$WORK/$name.$layout.swift.pcmrec" "$WORK/$name.$layout.mp4.pcmrec" "$ch" | tail -1)" || status=1
+    echo "$name $codec $layout MP4: $m"
+    rm -f "$WORK/$name.$layout.mp4"
   done
 done
 exit $status
