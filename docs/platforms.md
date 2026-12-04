@@ -54,7 +54,7 @@ How it would work:
 | Build | One-pass output vs Aether's Swift renderer (macOS -O) |
 |---|---|
 | macOS, Accelerate (default) | bit-identical, every decision identical (validation.md) |
-| macOS, `portable-dsp` | every decision identical; at most 2 LSB difference (24-bit), measured on the test clips |
+| macOS, `portable-dsp` | 18 test clips: decisions identical except one near-tie band at one hop in 2 of 36 renders; PCM at most 17 LSB off (24-bit, about −114 dBFS), at most 4 LSB outside the two loudest clips (validation.md) |
 | Linux / Windows | portable DSP and the platform's libm (sinf/cosf/powf…); expected to match macOS portable within a few LSB but **not measured** |
 
 The vDSP DFT takes a different rounding path when both output planes are 64-byte aligned.
