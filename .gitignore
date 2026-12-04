@@ -1,0 +1,14 @@
+/target
+/third_party/
+/tools/**/.build/
+/tools/**/out/
+*.mkv
+*.mp4
+*.m2ts
+*.thd
+*.dts
+*.pcm
+*.wav
+*.pkts
+.env
+.env.*
