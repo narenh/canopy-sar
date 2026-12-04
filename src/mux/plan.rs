@@ -125,11 +125,6 @@ impl Plan {
         (k < self.fragments.len() && self.fragments[k].offset <= pos).then_some(k)
     }
 
-    /// The fragment presenting time `ns`.
-    pub fn fragment_for_time(&self, ns: i64) -> usize {
-        self.fragments.partition_point(|f| f.end_ns <= ns).min(self.fragments.len() - 1)
-    }
-
     pub fn header_len(&self) -> u64 { (self.init.bytes.len() + self.sidx.len()) as u64 }
 }
 

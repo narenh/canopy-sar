@@ -11,7 +11,7 @@ use crate::mux::plan::Plan;
 use crate::render::layout::Layout;
 use crate::session::Session;
 use crate::source::http::{redact, HttpSource, Shared, Unauthorized};
-use anyhow::{bail, Context};
+use anyhow::bail;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};

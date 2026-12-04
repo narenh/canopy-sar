@@ -11,6 +11,7 @@ pub struct Init {
     pub bytes: Vec<u8>,
     /// Timescales movenc chose: video (track 1), audio (track 2).
     pub video_timescale: u32,
+    #[allow(dead_code)]
     pub audio_timescale: u32,
 }
 

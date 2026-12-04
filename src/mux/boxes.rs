@@ -5,7 +5,6 @@ pub struct W { pub b: Vec<u8>, open: Vec<usize> }
 
 impl W {
     pub fn new() -> Self { W::default() }
-    pub fn u8(&mut self, v: u8) -> &mut Self { self.b.push(v); self }
     pub fn u16(&mut self, v: u16) -> &mut Self { self.b.extend_from_slice(&v.to_be_bytes()); self }
     pub fn u32(&mut self, v: u32) -> &mut Self { self.b.extend_from_slice(&v.to_be_bytes()); self }
     pub fn i32(&mut self, v: i32) -> &mut Self { self.b.extend_from_slice(&v.to_be_bytes()); self }

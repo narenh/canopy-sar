@@ -69,6 +69,7 @@ impl Speaker {
     }
 
     /// FFmpeg's abbreviation, as ffprobe prints it.
+    #[allow(dead_code)]
     pub fn ff_name(self) -> &'static str {
         use Speaker::*;
         match self {
@@ -136,6 +137,7 @@ impl Default for ElementState {
 
 /// `ObjectAudioMetadataUpdate`.
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct MetadataUpdate { pub frame_offset: usize, pub states: Vec<Option<ElementState>> }
 
 /// `ObjectAudioBedFold`.
@@ -148,6 +150,7 @@ pub struct Bed { pub roles: Vec<Role>, pub planes: Vec<Vec<f32>>, pub folds: Vec
 
 /// `ObjectAudioDecodedBlock`, owning its planes.
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct DecodedBlock {
     pub sample_rate: u32,
     pub frame_count: usize,

@@ -43,6 +43,15 @@ impl Session {
         video.select(&[plan.video_stream]);
         let mut audio = Demuxer::open_with(probe_src, false, true)?;
         audio.select(&[audio_stream]);
+        if codec == ObjectCodec::TrueHD {
+            // Aether renders Atmos only: the first major sync says whether the stream carries it.
+            let mut verdict = None;
+            for _ in 0..256 {
+                match audio.read()? { Some(p) => { verdict = crate::render::majorsync::is_atmos(&p.data); if verdict.is_some() { break; } } None => break }
+            }
+            if verdict != Some(true) { bail!("not TrueHD Atmos (no Atmos major sync in the first packets)"); }
+            audio.seek_flags(plan.video_stream, 0, true)?;
+        }
         let dtsx = if codec == ObjectCodec::Dtsx {
             let mut head = Vec::new();
             while head.len() < 512 {

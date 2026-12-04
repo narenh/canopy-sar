@@ -53,6 +53,7 @@ impl Phased {
 impl std::ops::Index<usize> for Phased { type Output = f32; fn index(&self, i: usize) -> &f32 { &self.buf[self.start + i] } }
 impl std::ops::Deref for Phased { type Target = [f32]; fn deref(&self) -> &[f32] { &self.buf[self.start..self.start + self.len] } }
 
+#[allow(dead_code)]
 pub struct BedRegression {
     pub layout: Layout,
     pub bed_roles: Vec<Role>,

@@ -28,6 +28,7 @@ unsafe extern "C" fn seek_cb(opaque: *mut c_void, offset: i64, whence: i32) -> i
     }
 }
 
+#[allow(dead_code)]
 pub struct Packet { pub stream: usize, pub pts: i64, pub dts: i64, pub duration: i64, pub pos: i64, pub key: bool, pub data: Vec<u8> }
 
 pub struct Demuxer {
