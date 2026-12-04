@@ -1,0 +1,27 @@
+[package]
+name = "canopy-sar"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-only"
+description = "Canopy+ Spatial Audio renderer: TrueHD Atmos / DTS:X to a 7.1.4 or 9.1.6 PCM bed, served next to Plex"
+repository = "https://github.com/narenh/canopy-sar"
+publish = false
+
+[dependencies]
+# LibTrueHD 3.2.0, the decoder AetherEngine 7.78.0 ships. Default features: the interpolating
+# decode is left out, as in the shipped TrueHD.xcframework.
+truehd-atmos-ffi = { git = "https://github.com/superuser404notfound/LibTrueHD", rev = "12b26e487a2ade918e53380d47f5727883fedafc" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+
+[build-dependencies]
+bindgen = "0.72"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+
+[profile.dev]
+opt-level = 2
