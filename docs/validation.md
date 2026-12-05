@@ -117,9 +117,40 @@ Also checked on the MP4 output:
 - ffprobe reports the contract channel layouts (design.md).
 - Video packets read back identical to the MKV's (order, pts, size, flags, CRC32 per packet).
 - Seeking through the sidx lands on fragment keyframes.
-- Rendering every fragment from a seek (last to first) gives identical video. Audio is
-  bit-identical where the restart lands on the one-pass sample grid; elsewhere it is offset
-  by the Matroska timestamp rounding (design.md).
+- Rendering every fragment from a seek (last to first) gives identical video.
+- AVFoundation reads the audio layout as `Atmos_7_1_4` and `Atmos_9_1_6` (AVURLAsset on a
+  downloaded piece of the output, macOS 27).
+
+## Seeks
+
+After a seek, canopy-sar's audio is compared with Aether's own renderer restarted from the same
+packets: `canopy-sar render clip.mkv out.mp4 --from K --dump-packets seek.pkts`, then
+`tools/aether-reference seek.pkts …` and `tools/compare-span.py` against the PCM in `out.mp4`.
+Six new 60 s clips (Gravity, Blade Runner 2049 and Dune (2021) in TrueHD Atmos; A Beautiful
+Planet and Independence Day in DTS:X IMAX; How to Train Your Dragon 2 in DTS:X), cut from the
+library on 2026-12-04, also pass `tools/validate.sh` bit for bit in both layouts.
+
+| Seek | vs Aether from the same packets | vs Aether played from the start |
+|---|---|---|
+| Gravity, TrueHD, 7.1.4, fragment 10 | bit-identical | 8 frames off; never identical (36 s) |
+| Gravity, TrueHD, 9.1.6, fragment 20 | bit-identical | 24 frames off; identical from 0.40 s |
+| Blade Runner 2049, TrueHD, 7.1.4, fragment 12 | bit-identical | 24 frames off; identical from 0.43 s |
+| Dune, TrueHD, 9.1.6, fragment 15 | bit-identical | never identical (27 s) |
+| A Beautiful Planet, DTS:X IMAX, 7.1.4, fragment 10 | bit-identical | identical from 0.44 s |
+| Independence Day, DTS:X IMAX, 9.1.6, fragment 14 | bit-identical | 16 frames off; identical from 0.47 s |
+| How to Train Your Dragon 2, DTS:X, 7.1.4, fragment 20 | bit-identical | 16 frames off; identical from 0.41 s |
+
+The one-pass renders start at each clip's second packet: the stream copy left a 43-103 ms
+timestamp jump after the first one, which a one-pass render does not follow (design.md).
+
+Why TrueHD differs: BedRegression's 512-frame hops are counted from where the renderer starts,
+and TrueHD restarts on a 40-frame access unit. In the Gravity clip, Aether restarted at two
+major syncs whose distance from the one-pass start is a multiple of 512 frames, with exact
+timestamps, matched the one-pass render from 0.44 s and 0.50 s; restarted at a major sync 248
+frames off the grid, it never matched. The difference that stays is about -25 to -60 dB below
+the signal per channel, with the LFE identical. On the full 90 minute Gravity file through the
+server, none of 4 seeks (at 10, 50 and 90 % and the last fragment) matched the one-pass render
+(offsets +16 and -8 frames). So TrueHD matched after 2 of 8 seeks in all.
 
 ## Speed (this Apple silicon Mac, one core per stream)
 

@@ -10,7 +10,7 @@ Apple TV cannot pass a lossless object track through to a receiver. While Aether
 
 - **Input:** a title on your Plex server with a TrueHD track carrying Atmos objects, or a DTS-HD MA track carrying DTS:X.
 - **Output:** the same title with the video stream-copied untouched and that one audio track replaced by **24-bit, 48 kHz PCM** rendered to **7.1.4** (12 channels) or **9.1.6** (16 channels).
-- canopy-sar reads from Plex over HTTP with the token of whoever is playing. It never mounts your media, never writes tokens to disk (they stay in memory while a title is in use), and cannot read anything the person asking couldn't already play.
+- canopy-sar reads from Plex over HTTP with the token of whoever is playing. It never mounts your media, never writes tokens to disk (they stay in memory while a title is in use), and cannot read anything the person asking couldn't already play. It adds no access control of its own: whatever Plex lets a request read, canopy-sar serves. If your Plex server allows some networks in without a token, anyone who can reach canopy-sar there can use it without one too.
 
 ## Who runs it
 
@@ -55,7 +55,7 @@ Only Matroska sources with Cues are supported for now, since seeking relies on t
 
 ### API
 
-- `GET|HEAD /v1/render.mp4?server=…&part=…&audio=N&layout=7.1.4|9.1.6`, with the viewer's token in the `X-Plex-Token` header. `src=<full part URL>` works in place of `server` and `part`. `layout` defaults to 7.1.4. Single byte ranges, `206`, `ETag`. Tracks it can't render get `422`.
+- `GET|HEAD /v1/render.mp4?server=…&part=…&audio=N&layout=7.1.4|9.1.6`, with the viewer's token in the `X-Plex-Token` header. `src=<full part URL>` works in place of `server` and `part`. `layout` defaults to 7.1.4. Single byte ranges, `206`, `ETag`. Tracks it can't render get `422`. A token Plex refuses gets `401`; some Plex servers answer a bad token with `503` instead, which canopy-sar passes on as `502`.
 - `GET /v1/identity`: version, components, layouts, codecs and base URL.
 - `GET /healthz`
 
@@ -67,11 +67,13 @@ A player that wants to play canopy-sar output needs to accept this:
 
 - **Container:** fragmented MP4, with a complete `sidx`.
 - **Audio:** `ipcm` sample entry, `pcm_s24le`, 48 kHz, with a `chnl` box naming every channel.
-  - **7.1.4:** FL FR FC LFE BL BR SL SR TFL TFR TBL TBR. CoreAudio reads it as `Atmos_7_1_4`.
-  - **9.1.6:** FL FR FC LFE SL SR BL BR WL WR TFL TFR TSL TSR TBL TBR. CoreAudio reads it as `Atmos_9_1_6`.
+  - **7.1.4:** FL FR FC LFE SL SR BL BR TFL TFR TBL TBR (CoreAudio's L R C LFE Ls Rs Rls Rrs Vhl Vhr Ltr Rtr). AVFoundation reads it as `Atmos_7_1_4`.
+  - **9.1.6:** FL FR FC LFE SL SR BL BR WL WR TFL TFR TSL TSR TBL TBR (CoreAudio's L R C LFE Ls Rs Rls Rrs Lw Rw Vhl Vhr Ltm Rtm Ltr Rtr). AVFoundation reads it as `Atmos_9_1_6`.
 - **Video:** stream-copied from the source.
 
 Matroska can't carry this: it has no way to name the channels of a PCM track, so a player reads it as an unknown layout.
+
+AVFoundation (AVPlayer, AVURLAsset) can't stream the URL directly: before it reports any tracks it reads every fragment of the file, which here means rendering the whole title, and it gives up after about two minutes. Players that seek through the `sidx`, like AetherEngine and FFmpeg, read only what they play. A downloaded piece of the output opens in AVFoundation fine.
 
 AetherEngine plays this format once a proposed engine change lands. Today it plays any source wider than 8 channels as stereo.
 
@@ -88,7 +90,10 @@ The renderer is a Rust port of [AetherEngine](https://github.com/superuser404not
 | macOS (Accelerate) | **Bit-identical** PCM (0 differing of 1.46 billion samples) and identical decisions, 7.1.4 and 9.1.6, all 18 clips, including the PCM inside the served MP4. |
 | Portable (Linux, Windows; `--features portable-dsp`) | PCM within 17 LSB of 24-bit (about −114 dBFS), within 4 LSB on 16 of 18 clips. Decisions identical except 2 near-ties in 36 renders. |
 
-After a seek the renderer restarts 1 s early, as AetherEngine does. Where that lands on the same sample grid as playing from the start, the output is identical; otherwise it can differ by Matroska's millisecond timestamp rounding.
+After a seek the renderer restarts 1 s early, as AetherEngine does. The audio after a seek is bit-identical to what Aether's own renderer makes when it restarts from the same packet (checked on 7 seeks, TrueHD and DTS:X). It is not always identical to playing from the start:
+
+- **DTS:X:** identical about 0.5 s after the restart, though it can sit up to 16 samples (0.33 ms) off, from Matroska's millisecond timestamps.
+- **TrueHD:** sometimes identical about 0.5 s after the restart, often never (identical in 2 of 8 seeks tested). The renderer works in 512-sample steps counted from where it started, and a TrueHD restart lands on a 40-sample access unit. When the steps fall elsewhere than in a play from the start, the output stays slightly different (about −25 to −60 dB below the signal, per channel) for as long as it plays. Aether on Apple TV does the same after its own seeks.
 
 Run `tools/validate.sh` to repeat the check on your own clips (macOS only). Method and numbers: [docs/validation.md](docs/validation.md).
 

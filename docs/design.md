@@ -16,11 +16,14 @@ start, its output is bit-identical to Aether's own Swift renderer (see validatio
 | Container | MP4 (ISO BMFF), fragmented: `ftyp` `moov` (empty sample tables, `mvex`) `sidx` then `moof`/`mdat`/`free` per fragment |
 | Track 1 | the source video, stream-copied (HEVC tagged `hvc1`, or `dvh1` for Dolby Vision profile 5; H.264 `avc1`); `dvcC`/`dvvC` kept |
 | Track 2 | `ipcm` sample entry with `pcmC` (24 bit, little endian) and `chnl`; codec `pcm_s24le`, 48000 Hz; samples of 1024 frames |
-| 7.1.4 | 12 channels, FFmpeg's named `7.1.4`: FL FR FC LFE BL BR SL SR TFL TFR TBL TBR (native order) |
-| 9.1.6 | 16 channels, custom layout FL FR FC LFE SL SR BL BR WL WR TFL TFR TSL TSR TBL TBR. This is Aether's order; FFmpeg's own `9.1.6` uses FLC/FRC instead of WL/WR and is not used |
+| 7.1.4 | 12 channels, custom layout FL FR FC LFE SL SR BL BR TFL TFR TBL TBR: Aether's order, which is CoreAudio's `Atmos_7_1_4` (L R C LFE Ls Rs Rls Rrs Vhl Vhr Ltr Rtr). FFmpeg's native order would put BL BR before SL SR, and AVFoundation then reads the track as unordered channel descriptions |
+| 9.1.6 | 16 channels, custom layout FL FR FC LFE SL SR BL BR WL WR TFL TFR TSL TSR TBL TBR: Aether's order, which is CoreAudio's `Atmos_9_1_6`. FFmpeg's own `9.1.6` uses FLC/FRC instead of WL/WR and is not used |
 
-Checked with ffprobe: 7.1.4 reads back as `channels=12 channel_layout=7.1.4` and 9.1.6 as
-`16 channels (FL+FR+FC+LFE+SL+SR+BL+BR+WL+WR+TFL+TFR+TSL+TSR+TBL+TBR)`, each channel listed once.
+Checked with ffprobe: 7.1.4 reads back as `12 channels (FL+FR+FC+LFE+SL+SR+BL+BR+TFL+TFR+TBL+TBR)`
+and 9.1.6 as `16 channels (FL+FR+FC+LFE+SL+SR+BL+BR+WL+WR+TFL+TFR+TSL+TSR+TBL+TBR)`, each channel
+listed once. AVFoundation (macOS 27, AVURLAsset on a downloaded piece of the output) reads the
+layout tags `Atmos_7_1_4` and `Atmos_9_1_6`. The `chnl` box lists explicit speaker positions in
+channel order (ISO/IEC 23091-3: SL/SR are Ls/Rs 4/5, BL/BR are Lsr/Rsr 8/9).
 The mapping from Aether's `SpatialSpeaker` positions to FFmpeg channels is in
 `src/render/layout.rs` (`av_channel`): side = SL/SR, rear = BL/BR, top middle = TSL/TSR.
 
@@ -49,7 +52,10 @@ GET      /healthz        "ok"
 - Responses use 200 or 206, `Content-Length`, `Accept-Ranges: bytes` and a stable `ETag`. A
   single byte range is supported (for a multi-range request, the first range is served). Bad
   ranges get 416.
-- Errors: 400 for bad parameters or a disallowed host. 401 when Plex refuses the token. 422
+- Errors: 400 for bad parameters or a disallowed host. 401 when Plex refuses the token with
+  401 or 403. Some Plex servers answer a bad token on a part URL with 503 (seen on a server that
+  allows its LAN in without a token); that is retried twice and then returned as 502, after about
+  3.5 s. 422
   when the file or track cannot be rendered (not Matroska, no Cues, not TrueHD or DTS, or a
   DTS track that is not DTS:X Aether renders). 502 when reading from Plex fails.
 - `--allow-host` (or `CANOPY_SAR_ALLOW_HOSTS`, comma-separated; `.suffix` matches subdomains)
@@ -57,6 +63,17 @@ GET      /healthz        "ok"
 - `--base-url` (or `CANOPY_SAR_BASE_URL`) is reported by `/v1/identity`. For discovery, a
   client can read a line `_canopy_renderer: https://…` from a Plex collection description and
   check that URL's `/v1/identity`.
+
+Access: canopy-sar adds no access control of its own. A request reads whatever Plex lets it
+read with the token it brings, or with none. If Plex allows the canopy-sar host's network in
+without a token, anyone who can reach canopy-sar can read that server's files through it.
+`--allow-host` only limits which servers it reads from.
+
+AVFoundation: AVURLAsset and AVPlayer can't stream the render URL. Before reporting tracks,
+AVURLAsset reads every `moof` of the file (about 1,100 range requests a minute, each making the
+server render a fragment) and fails with -12190 after about 110 s; a `mehd` box does not change
+this. Clients that seek through the `sidx` (AetherEngine, FFmpeg) are fine. AVURLAsset does send
+headers given with `AVURLAssetHTTPHeaderFieldsKey` (an undocumented key).
 
 Tokens: the token is sent only to the source host, in the `X-Plex-Token` header. It is kept
 in memory while an output is open and dropped after `--idle-secs` (default 900) without use.
@@ -105,14 +122,25 @@ next fragment is rendered in the background. One renderer runs per output:
   gives exactly the one-pass output.
 - Any other fragment restarts the renderer, as Aether does on a seek (`startSegment`): the
   audio demuxer is positioned through the video Cues 1 s before the fragment and the output
-  before the fragment is discarded. Audio after a seek can differ from the one-pass output:
-  - When the restart lands on the same sample grid, the renderer state has converged by the
-    fragment start and the output is bit-identical.
-  - Otherwise the audio is offset by the Matroska millisecond rounding of the first packet's
-    timestamp (seen: 16 frames, 0.33 ms, in a DTS:X clip).
-  - In a source whose audio timestamps jump (one test clip has a 63 ms gap after its first
-    packet), the one-pass render follows the sample count (as Aether does) while a seek
-    follows the timestamp.
+  before the fragment is discarded. The renderer starts producing at the first major sync
+  (TrueHD) or frame (DTS) it is given, placed at that packet's timestamp.
+  - Against Aether: rendered from the same packets after the same restart, Aether's Swift
+    renderer and canopy-sar's served fragments are bit-identical (7 seeks: 4 TrueHD, 3 DTS:X,
+    both layouts; `render --from K --dump-packets` writes the packets for
+    `tools/aether-reference`).
+  - Against playing from the start, the output can differ in two ways. Its position can be off
+    by Matroska's millisecond rounding of the first packet's timestamp (seen: -8 and +16 frames).
+    And BedRegression works in 512-frame hops counted from where the renderer started: a DTS
+    frame is 512 frames, so a DTS:X restart stays on the one-pass hop grid and becomes
+    bit-identical about 0.4-0.5 s after the restart (3 of 3 seeks, after any 16-frame offset).
+    A TrueHD access unit is 40 frames, so a restart at a major sync is on the grid only when
+    its distance from the one-pass start is a multiple of 512 frames. Then it becomes
+    bit-identical after about 0.4-0.5 s; otherwise it never does (2 of 8 seeks were on the
+    grid). Off the grid, Gravity's difference stayed at -25 to -60 dB below the signal per
+    channel (LFE identical) for 36 s. Aether's own seeks on Apple TV behave the same way.
+  - In a source whose audio timestamps jump (a stream-copied clip can have a gap of about
+    50 ms after its first packet), the one-pass render follows the sample count (as Aether
+    does) while a seek follows the timestamp.
 
   So a range fetched again after its fragment left the cache can hold slightly different PCM
   values. The box structure and the video bytes are always the same.
