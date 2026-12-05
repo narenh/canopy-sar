@@ -230,8 +230,9 @@ pub fn read_video_cues(src: &mut dyn ByteSource) -> anyhow::Result<Option<MkvInd
 pub enum Block<'a> {
     /// The buffer does not start with a block element.
     NotBlock,
-    /// The element is `needed` bytes long; the buffer holds fewer.
-    Short { needed: usize },
+    /// The element is `needed` bytes long; the buffer holds fewer. `track` when the buffer holds the
+    /// block's track number.
+    Short { needed: usize, track: Option<u64> },
     /// Lacing (several frames in one block), which subtitle tracks do not use.
     Laced { track: u64 },
     Frame { track: u64, rel_time: i16, duration: Option<u64>, data: &'a [u8] },
@@ -243,7 +244,17 @@ pub fn parse_block(b: &[u8]) -> Block<'_> {
     let Some((size, sl)) = vint(b, il, false) else { return Block::NotBlock };
     if size == u64::MAX || size > 64 << 20 { return Block::NotBlock; }
     let end = il + sl + size as usize;
-    if end > b.len() { return Block::Short { needed: end }; }
+    if end > b.len() {
+        let at = il + sl;
+        let track = if id == 0xA3 { vint(b, at, false).map(|t| t.0) } else {
+            // A BlockGroup's Block usually comes first.
+            match vint(b, at, true) {
+                Some((0xA1, cl)) => vint(b, at + cl, false).and_then(|(_, szl)| vint(b, at + cl + szl, false)).map(|t| t.0),
+                _ => None,
+            }
+        };
+        return Block::Short { needed: end, track };
+    }
     let body = &b[il + sl..end];
     let (block, duration) = if id == 0xA3 { (body, None) } else {
         let mut blk = None; let mut dur = None;

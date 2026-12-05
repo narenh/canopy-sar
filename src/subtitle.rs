@@ -100,8 +100,20 @@ fn decompress(track: &TrackEntry, data: &[u8]) -> anyhow::Result<Vec<u8>> {
 /// The track's events from its Cues: one read per cue (two when a block is larger than the first
 /// read), on `threads` threads.
 pub fn collect_by_cues(src: &dyn RangeRead, head: &MkvHead, track: &TrackEntry, cues: &[ebml::TrackCue], threads: usize, stats: &Stats) -> anyhow::Result<Vec<Event>> {
-    const FIRST: usize = 16 << 10;
+    // Most PGS display sets fit in 16 KB; text blocks are rarely over a few hundred bytes.
+    let first: usize = if Format::for_codec(&track.codec_id) == Some(Format::Sup) { 16 << 10 } else { 2 << 10 };
     let scale = head.timestamp_scale as i128;
+    let event = |c: &ebml::TrackCue, duration: Option<u64>, data: &[u8], pos: u64| -> anyhow::Result<Event> {
+        let dur = duration.or(c.duration);
+        Ok(Event { start_ns: (c.time as i128 * scale) as i64, duration_ns: dur.map(|d| (d as i128 * scale) as i64), data: decompress(track, data)?, pos })
+    };
+    let hint = match cues.first() {
+        Some(c) => {
+            let h = src.read_range(c.cluster_pos, 12)?; stats.add(h.len());
+            ebml::element_header_len(&h).map(|(_, hl, _)| hl.saturating_sub(5).min(7)).unwrap_or(0)
+        }
+        None => 0,
+    };
     let one = |c: &ebml::TrackCue| -> anyhow::Result<Event> {
         let Some(rel) = c.relative_pos else {
             // Without CueRelativePosition the block is somewhere in the cluster: read the cluster.
@@ -113,26 +125,31 @@ pub fn collect_by_cues(src: &dyn RangeRead, head: &MkvHead, track: &TrackEntry, 
             return events.into_iter().find(|e| e.start_ns as i128 == want).context("no block at the cue's time in its cluster");
         };
         // The cluster's data starts 5 to 12 bytes after the cluster's first byte (4-byte ID, then a
-        // size of 1 to 8 bytes). Read from the earliest place the block can start.
+        // size of 1 to 8 bytes). Read from the earliest place the block can start, try the offset
+        // the file's first cluster header gives (muxers write one size length throughout), then
+        // the others: every offset without reading more first, then those whose block is longer
+        // than the read, shortest first.
         let base = c.cluster_pos + 5 + rel;
-        let mut b = src.read_range(base, FIRST + 7)?; stats.add(b.len());
-        for skip in 0..8usize {
-            if skip >= b.len() { break; }
-            let at = base + skip as u64;
-            let mut parsed = ebml::parse_block(&b[skip..]);
-            if let Block::Short { needed } = parsed {
-                if needed > 64 << 20 { continue; }
-                let more = src.read_range(at, needed)?; stats.add(more.len());
-                b.truncate(skip); b.extend_from_slice(&more);
-                parsed = ebml::parse_block(&b[skip..]);
-            }
-            match parsed {
+        let b = src.read_range(base, first + 7)?; stats.add(b.len());
+        let order: Vec<usize> = std::iter::once(hint).chain((0..8).filter(|&k| k != hint)).collect();
+        let mut short = Vec::new();
+        for &skip in &order {
+            if skip >= b.len() { continue; }
+            match ebml::parse_block(&b[skip..]) {
                 Block::Frame { track: t, duration, data, .. } if t == track.number => {
-                    let dur = duration.or(c.duration);
-                    return Ok(Event { start_ns: (c.time as i128 * scale) as i64, duration_ns: dur.map(|d| (d as i128 * scale) as i64), data: decompress(track, data)?, pos: at });
+                    return event(c, duration, data, base + skip as u64);
                 }
-                Block::Laced { track: t } if t == track.number => bail!("laced subtitle block at {at}"),
+                Block::Laced { track: t } if t == track.number => bail!("laced subtitle block at {}", base + skip as u64),
+                Block::Short { needed, track: t } if needed <= 64 << 20 && t.is_none_or(|t| t == track.number) => short.push((needed, skip)),
                 _ => {}
+            }
+        }
+        short.sort();
+        for (needed, skip) in short {
+            let at = base + skip as u64;
+            let more = src.read_range(at, needed)?; stats.add(more.len());
+            if let Block::Frame { track: t, duration, data, .. } = ebml::parse_block(&more) {
+                if t == track.number { return event(c, duration, data, at); }
             }
         }
         bail!("no block of track {} at cluster {} + {rel}", track.number, c.cluster_pos)
@@ -179,59 +196,97 @@ fn cluster_events(b: &[u8], data_pos: u64, head: &MkvHead, track: &TrackEntry) -
     Ok(out)
 }
 
-/// Every subtitle track's events, read from the first Cluster to the end in `chunk`-byte reads:
-/// the fallback for files whose subtitle tracks have no Cues. `progress` gets bytes read so far.
+/// Requests kept in flight by `scan`.
+const SCAN_AHEAD: usize = 4;
+
+/// `scan`'s view of the file: bytes [pos0, pos0 + buf.len() - off), refilled in order by reads
+/// issued up to SCAN_AHEAD chunks ahead.
+struct Window<'scope> {
+    buf: Vec<u8>, off: usize, pos0: u64,
+    inflight: std::collections::VecDeque<std::thread::ScopedJoinHandle<'scope, anyhow::Result<Vec<u8>>>>,
+    next: u64,
+}
+
+impl<'scope> Window<'scope> {
+    /// Makes [pos, pos + need) available; false at the end of the file.
+    fn fill<'env>(&mut self, s: &'scope std::thread::Scope<'scope, 'env>, src: &'env dyn RangeRead, end: u64, chunk: usize,
+                  stats: &'env Stats, progress: &dyn Fn(u64), pos: u64, need: usize) -> anyhow::Result<bool> {
+        if pos < self.pos0 { bail!("scan went backwards"); }
+        let have = (self.buf.len() - self.off) as u64;
+        if pos - self.pos0 >= have {
+            // Past everything held: start reading at pos (a skipped element larger than the window).
+            if pos - self.pos0 > have || self.inflight.is_empty() {
+                for h in self.inflight.drain(..) { let _ = h.join(); }
+                self.next = pos;
+            }
+            self.buf.clear(); self.off = 0;
+            self.pos0 = pos;
+        } else {
+            self.off += (pos - self.pos0) as usize;
+            self.pos0 = pos;
+        }
+        if self.off > chunk { self.buf.drain(..self.off); self.off = 0; }
+        while self.buf.len() - self.off < need {
+            while self.inflight.len() < SCAN_AHEAD && self.next < end {
+                let at = self.next;
+                let n = (chunk as u64).min(end - at) as usize;
+                self.next += n as u64;
+                self.inflight.push_back(s.spawn(move || { let b = src.read_range(at, n)?; stats.add(b.len()); Ok(b) }));
+            }
+            let Some(h) = self.inflight.pop_front() else { return Ok(false) };
+            let b = h.join().map_err(|_| anyhow::anyhow!("scan read panicked"))??;
+            if b.is_empty() { return Ok(false); }
+            self.buf.extend_from_slice(&b);
+            progress(self.pos0 + (self.buf.len() - self.off) as u64);
+        }
+        Ok(true)
+    }
+    fn at(&self) -> &[u8] { &self.buf[self.off..] }
+}
+
+/// Every subtitle track's events, read from the first Cluster to the end in `chunk`-byte reads,
+/// SCAN_AHEAD at a time: the fallback for files whose subtitle tracks have no Cues. `progress`
+/// gets the bytes read so far.
 pub fn scan(src: &dyn RangeRead, head: &MkvHead, chunk: usize, stats: &Stats, progress: &dyn Fn(u64)) -> anyhow::Result<HashMap<u64, Vec<Event>>> {
     let subs: HashMap<u64, &TrackEntry> = head.tracks.iter().filter(|t| t.kind == 0x11).map(|t| (t.number, t)).collect();
     let mut out: HashMap<u64, Vec<Event>> = subs.keys().map(|&k| (k, Vec::new())).collect();
     let end = head.segment_end;
-    // A sliding window over the file: [buf_pos, buf_pos + buf.len()).
-    let mut buf: Vec<u8> = Vec::new();
-    let mut buf_pos = head.seg_data;
-    let mut pos = head.seg_data;
-    let fill = |buf: &mut Vec<u8>, buf_pos: &mut u64, pos: u64, need: usize| -> anyhow::Result<bool> {
-        if pos < *buf_pos { bail!("scan went backwards"); }
-        let drop = ((pos - *buf_pos) as usize).min(buf.len());
-        buf.drain(..drop); *buf_pos += drop as u64;
-        if pos > *buf_pos { *buf_pos = pos; buf.clear(); }
-        while buf.len() < need {
-            let at = *buf_pos + buf.len() as u64;
-            if at >= end { return Ok(false); }
-            let n = chunk.max(need - buf.len()).min((end - at) as usize);
-            let b = src.read_range(at, n)?; stats.add(b.len());
-            if b.is_empty() { return Ok(false); }
-            buf.extend_from_slice(&b);
-            progress(at + b.len() as u64);
-        }
-        Ok(true)
-    };
-    let mut cluster_time = 0i64;
     let scale = head.timestamp_scale as i128;
-    while pos < end {
-        if !fill(&mut buf, &mut buf_pos, pos, 12)? { break; }
-        let Some((id, hl, size)) = ebml::element_header_len(&buf[..]) else { bail!("bad element at {pos}") };
-        match id {
-            // Descend into clusters (also when their size is unknown).
-            0x1F43B675 => { pos += hl as u64; continue; }
-            0xE7 => {
-                if !fill(&mut buf, &mut buf_pos, pos, hl + size as usize)? { break; }
-                cluster_time = buf[hl..hl + size as usize].iter().fold(0i64, |a, x| (a << 8) | *x as i64);
-            }
-            0xA3 | 0xA0 => {
-                // Every byte is read anyway: take the whole block and look at its track.
-                if !fill(&mut buf, &mut buf_pos, pos, hl + size as usize)? { break; }
-                if let Block::Frame { track: t, rel_time, duration, data, .. } = ebml::parse_block(&buf[..hl + size as usize]) {
-                    if let Some(te) = subs.get(&t) {
-                        out.get_mut(&t).unwrap().push(Event { start_ns: ((cluster_time + rel_time as i64) as i128 * scale) as i64,
-                            duration_ns: duration.map(|d| (d as i128 * scale) as i64), data: decompress(te, data)?, pos });
+    std::thread::scope(|s| -> anyhow::Result<()> {
+        let mut w = Window { buf: Vec::new(), off: 0, pos0: head.seg_data, inflight: Default::default(), next: head.seg_data };
+        let mut pos = head.seg_data;
+        let mut cluster_time = 0i64;
+        let r = (|| -> anyhow::Result<()> {
+            while pos < end {
+                if !w.fill(s, src, end, chunk, stats, progress, pos, 12)? { break; }
+                let Some((id, hl, size)) = ebml::element_header_len(w.at()) else { bail!("bad element at {pos}") };
+                match id {
+                    // Descend into clusters (also when their size is unknown).
+                    0x1F43B675 => { pos += hl as u64; continue; }
+                    0xE7 => {
+                        if !w.fill(s, src, end, chunk, stats, progress, pos, hl + size as usize)? { break; }
+                        cluster_time = w.at()[hl..hl + size as usize].iter().fold(0i64, |a, x| (a << 8) | *x as i64);
                     }
+                    0xA3 | 0xA0 => {
+                        // Every byte is read anyway: take the whole block and look at its track.
+                        if !w.fill(s, src, end, chunk, stats, progress, pos, hl + size as usize)? { break; }
+                        if let Block::Frame { track: t, rel_time, duration, data, .. } = ebml::parse_block(&w.at()[..hl + size as usize]) {
+                            if let Some(te) = subs.get(&t) {
+                                out.get_mut(&t).unwrap().push(Event { start_ns: ((cluster_time + rel_time as i64) as i128 * scale) as i64,
+                                    duration_ns: duration.map(|d| (d as i128 * scale) as i64), data: decompress(te, data)?, pos });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
+                if size == u64::MAX { bail!("unknown-size element {id:x} at {pos}"); }
+                pos += (hl as u64) + size;
             }
-            _ => {}
-        }
-        if size == u64::MAX { bail!("unknown-size element {id:x} at {pos}"); }
-        pos += (hl as u64) + size;
-    }
+            Ok(())
+        })();
+        for h in w.inflight.drain(..) { let _ = h.join(); }
+        r
+    })?;
     Ok(out)
 }
 
