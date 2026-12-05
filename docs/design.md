@@ -81,6 +81,85 @@ It is never written to disk. URLs are logged with any `X-Plex-Token` query param
 by `REDACTED`. Each new token is checked with Plex (a 1-byte range read) before it may use an
 output that is already open.
 
+## Subtitles
+
+```
+GET|HEAD /v1/subtitle?server=<Plex base URL>&part=<part key>&stream=<stream index>[&format=sup|srt|ass|vtt]
+GET|HEAD /v1/subtitle?src=<URL-encoded part URL>&stream=..
+         header  X-Plex-Token: <token>
+```
+
+One subtitle track of a Matroska file as a sidecar file, so a player can show it next to
+`/v1/render.mp4` (which carries no subtitles). Same token handling, `--allow-host` rules,
+single ranges and `ETag` as the render URL; the token is checked with Plex on every request,
+cached track or not.
+
+| Track codec | Served as | Notes |
+|---|---|---|
+| `S_HDMV/PGS` | `.sup` | Each block's segments with a `PG` header: PTS in 90 kHz, DTS 0. Byte-identical to `mkvextract`; FFmpeg's `.sup` differs only in writing DTS = PTS. |
+| `S_TEXT/UTF8`, `S_TEXT/ASCII` | `.srt` | UTF-8 with a BOM, LF line ends, cues sorted by start. A cue ends at start + BlockDuration (or CueDuration), else at the next cue. Identical to `mkvextract` on the files tried; FFmpeg's differs only in having no BOM and keeping CRLF inside cues. |
+| `S_TEXT/ASS`, `S_TEXT/SSA`, `S_ASS`, `S_SSA` | `.ass` | The CodecPrivate header, then one `Dialogue:` line per block in ReadOrder. |
+| `D_WEBVTT/*`, `S_TEXT/WEBVTT` | `.vtt` | Cue id and settings kept. |
+
+`format` is optional; when given it must be the track's own format. VobSub, encrypted tracks
+and anything else get 422, as does a stream that is not a subtitle track. `stream` is the
+Plex Stream `index`, FFmpeg's stream index: canopy-sar maps it to a Matroska track number the
+way FFmpeg's demuxer numbers streams. Header-stripping and zlib content compression are undone.
+
+Timeline: event times are the source's (cluster time + block time, or the CueTime), not
+shifted. `/v1/render.mp4` plays on the same timeline: its edit list cancels the 0.5 s
+composition offset, so FFmpeg (and AetherEngine through it) report video presentation times
+equal to the source's.
+
+### Reading only the subtitle blocks
+
+The Cues of most files list every subtitle block (mkvmerge does this by default): one
+CuePoint per block, with CueClusterPosition and CueRelativePosition. canopy-sar reads each
+block with one range request, 16 threads at a time: 16 KB for PGS (a second request when a
+display set is larger), 2 KB for text. The cluster header length, needed to turn the relative
+position into a file offset, is read once from the first cluster. Requests are random reads on
+the Plex host's disk, so the time is mostly seek time.
+
+On a library of 1,275 Matroska files (1,151 written by mkvmerge), sampled across every writing
+application:
+
+- Cues list every subtitle block: mkvmerge (all versions seen except one v4.0 file whose text
+  track had none), FFmpeg (Lavf57 to Lavf63), files with an empty WritingApp, `no_variable_data`,
+  WKSmerge. Checked against a full read of 42 tracks in 5 files: cue count = block count on every
+  track.
+- No subtitle Cues: MakeMKV (4 of 4 files) and HandBrake 0.10.2. Files from Lavf58.29.100 had no
+  Cues at all (so `/v1/render.mp4` refuses them too).
+
+A track whose Cues list only some of its blocks would come back short; that cannot be seen
+without reading the whole file, and none was found.
+
+### Files without subtitle Cues
+
+The whole file is read once, in order, 8 MB at a time with 4 requests in flight, and every
+subtitle track's events are written to `--subtitle-dir` (kept up to 2 GB, oldest removed
+first). Until that is done, requests for that file get 503 with `Retry-After: 30` and a line
+saying how far the read is. A read that fails answers 502 until the server restarts.
+
+### Cost
+
+Measured against Plex over the LAN, cold (track not built before; the Plex host's disk cache
+noted where it mattered):
+
+| File | Track | Events | Requests | Bytes read | Time |
+|---|---|---|---|---|---|
+| A Beautiful Planet (18.6 GB, mkvmerge) | PGS | 1,413 | 1,877 | 34 MB | 6.2 s (2.3 s with the Plex host's disk cache warm) |
+| Ice Age: Collision Course (12.3 GB, `no_variable_data`, compressed) | PGS | 3,886 | 3,895 | 75 MB | 22 s |
+| Ice Age: Collision Course | SRT | 1,538 | 1,538 | 25 MB | 9.9 s |
+| The Birdcage (9.4 GB, Lavf57) | ASS | 1,701 | 1,708 | 37 MB | 10.1 s |
+| Alien³ (26.4 GB, MakeMKV, no subtitle Cues) | all 20 tracks, whole-file read | 43,926 | 3,143 | 26.4 GB | 288 s (92 MB/s) |
+
+The text rows were measured with a 16 KB first read (2 KB now: the same number of requests, a
+tenth of the bytes). The Alien³ read was measured with one request at a time; with 4 in flight,
+another file read at about 85 MB/s, so over this LAN the limit is Plex or the network, not
+latency. At that rate an 88 GB file takes about 17 minutes. A built track is kept in memory
+(`--subtitle-cache-mb`, default 256) and served again in about 15 ms; a track from a
+whole-file read is built from `--subtitle-dir` in about 0.1 s.
+
 ## Byte layout
 
 ```

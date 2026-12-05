@@ -33,6 +33,8 @@ canopy-sar serve
 | `--fragment-cache` | `CANOPY_SAR_FRAGMENT_CACHE` | `6` | Rendered fragments kept per title for repeated and overlapping requests. |
 | `--idle-secs` | | `900` | How long an unused title, and the token it reads with, is kept. |
 | `--threads` | | `4` | Request-accepting threads. |
+| `--subtitle-cache-mb` | `CANOPY_SAR_SUBTITLE_CACHE_MB` | `256` | Built subtitle tracks kept in memory. |
+| `--subtitle-dir` | `CANOPY_SAR_SUBTITLE_DIR` | system temp dir | Where subtitle tracks from whole-file reads are kept (up to 2 GB, oldest removed first). |
 
 ### Pointing Canopy+ at it
 
@@ -56,6 +58,7 @@ Only Matroska sources with Cues are supported for now, since seeking relies on t
 ### API
 
 - `GET|HEAD /v1/render.mp4?server=…&part=…&audio=N&layout=7.1.4|9.1.6`, with the viewer's token in the `X-Plex-Token` header. `src=<full part URL>` works in place of `server` and `part`. `layout` defaults to 7.1.4. Single byte ranges, `206`, `ETag`. Tracks it can't render get `422`. A token Plex refuses gets `401`; some Plex servers answer a bad token with `503` instead, which canopy-sar passes on as `502`.
+- `GET|HEAD /v1/subtitle?server=…&part=…&stream=N&format=sup|srt|ass`: one subtitle track of the file as a sidecar, with the same token header and host rules. PGS comes back as `.sup`, SRT as `.srt`, ASS/SSA as `.ass` (WebVTT as `.vtt`); `format` is optional and must match the track's own. Times are the source's, the same timeline `/v1/render.mp4` plays on. The track is built from range reads of just its blocks, found through the Cues. A file whose subtitle tracks have no Cues (MakeMKV writes none) is read whole once in the background: until that is done the answer is `503` with `Retry-After`. Other codecs (VobSub, for one) get `422`.
 - `GET /v1/identity`: version, components, layouts, codecs and base URL.
 - `GET /healthz`
 
