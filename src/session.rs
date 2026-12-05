@@ -27,6 +27,8 @@ pub struct Session {
     audio_next: Option<i64>,
     audio_eof: bool,
     order: Vec<usize>,
+    /// Packets fed to the renderer, as a packet file (validation of seeks).
+    pub dump: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 const NS: sys::AVRational = sys::AVRational { num: 1, den: 1_000_000_000 };
@@ -62,7 +64,7 @@ impl Session {
         let bridge = pipeline::new_bridge(codec, layout, dtsx)?;
         let order = output_order(layout);
         Ok(Session { plan, codec, video, video_next: None, video_lookahead: None, audio, bridge, pending: Vec::new(),
-            audio_next: None, audio_eof: false, order })
+            audio_next: None, audio_eof: false, order, dump: None })
     }
 
     pub fn errors(&self) -> u64 { self.bridge.errors }
@@ -151,6 +153,12 @@ impl Session {
                     let ts = if p.pts != ffi::NOPTS { p.pts } else { p.dts };
                     let pts48 = (ts != ffi::NOPTS).then(|| rescale(ts, atb, TB48K));
                     if let Some(t) = pts48 { if t > end + 10 * 48_000 { log::warn!("no rendered audio for {start}..{end}; silence"); break; } }
+                    if let Some(w) = &mut self.dump {
+                        use std::io::Write;
+                        w.write_all(&pts48.unwrap_or(i64::MIN).to_le_bytes())?;
+                        w.write_all(&(p.data.len() as u32).to_le_bytes())?;
+                        w.write_all(&p.data)?;
+                    }
                     self.bridge.feed(&p.data, pts48);
                     self.pending.extend(self.bridge.take());
                 }

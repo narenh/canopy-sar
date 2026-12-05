@@ -47,6 +47,10 @@ enum Cmd {
         #[arg(long)] reverse: bool,
         /// Write the decision log here.
         #[arg(long)] trace: Option<PathBuf>,
+        /// Start at this fragment (a seek: the renderer restarts there) and render to the end.
+        #[arg(long)] from: Option<usize>,
+        /// Write the audio packets fed to the renderer to this packet file.
+        #[arg(long)] dump_packets: Option<PathBuf>,
     },
     /// Render a packet file to a PCM record file (validation).
     RenderPcm {
@@ -132,7 +136,7 @@ fn main() -> anyhow::Result<()> {
                 if pa == pb && sa == sb { "BIT-IDENTICAL" } else { "DIFFERENT" });
             if !(pa == pb && sa == sb) { std::process::exit(1); }
         }
-        Cmd::Render { input, output, audio, layout, reverse, trace } => {
+        Cmd::Render { input, output, audio, layout, reverse, trace, from, dump_packets } => {
             let layout = render::layout::Layout::parse(&layout).context("layout")?;
             if let Some(t) = trace { render::trace::enable(Box::new(BufWriter::new(std::fs::File::create(t)?))); }
             let started = std::time::Instant::now();
@@ -144,7 +148,12 @@ fn main() -> anyhow::Result<()> {
             f.set_len(plan.total_size)?;
             use std::io::{Seek, SeekFrom};
             f.write_all(&plan.init.bytes)?; f.write_all(&plan.sidx)?;
-            let mut ks: Vec<usize> = (0..plan.fragments.len()).collect();
+            if let Some(p) = dump_packets {
+                let mut w = BufWriter::new(std::fs::File::create(p)?);
+                w.write_all(b"CSPK")?;
+                s.dump = Some(w);
+            }
+            let mut ks: Vec<usize> = (from.unwrap_or(0)..plan.fragments.len()).collect();
             if reverse { ks.reverse(); }
             let t = std::time::Instant::now();
             for k in ks {
@@ -155,6 +164,7 @@ fn main() -> anyhow::Result<()> {
             let secs = plan.duration_ns as f64 * 1e-9;
             let el = t.elapsed().as_secs_f64();
             render::trace::disable();
+            if let Some(mut w) = s.dump.take() { w.flush()?; }
             eprintln!("rendered {secs:.1} s in {el:.2} s: {:.1}x real time, {} decoder errors", secs / el, s.errors());
         }
         Cmd::RenderPcm { input, output, codec, layout, trace } => {
