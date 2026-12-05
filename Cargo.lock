@@ -141,6 +141,7 @@ dependencies = [
  "clap",
  "env_logger",
  "log",
+ "miniz_oxide",
  "realfft",
  "serde_json",
  "tiny_http",

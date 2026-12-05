@@ -91,6 +91,13 @@ impl Shared {
 
     pub fn size(&self) -> u64 { self.size }
 
+    /// Bytes [from, from + len), uncached.
+    pub fn read_range(&self, from: u64, len: usize) -> anyhow::Result<Vec<u8>> {
+        if len == 0 || from >= self.size { return Ok(Vec::new()); }
+        let to = (from + len as u64).min(self.size) - 1;
+        Ok(self.fetch(from, to)?.0)
+    }
+
     /// Bytes [from, to] and the total size from Content-Range.
     fn fetch(&self, from: u64, to: u64) -> anyhow::Result<(Vec<u8>, Option<u64>)> {
         let token = self.token.read().unwrap().clone();

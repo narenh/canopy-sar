@@ -5,6 +5,7 @@ mod render;
 mod server;
 mod session;
 mod source;
+mod subtitle;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
@@ -51,6 +52,17 @@ enum Cmd {
         #[arg(long)] from: Option<usize>,
         /// Write the audio packets fed to the renderer to this packet file.
         #[arg(long)] dump_packets: Option<PathBuf>,
+    },
+    /// Write one subtitle track of a Matroska file as .sup, .srt or .ass (what /v1/subtitle serves).
+    Subtitle {
+        input: PathBuf, output: PathBuf,
+        /// Stream index (FFmpeg's, as Plex reports it).
+        #[arg(long)] stream: usize,
+        /// sup, srt, ass or vtt; default: the track's own.
+        #[arg(long)] format: Option<String>,
+        /// Read the whole file instead of using the Cues.
+        #[arg(long)] scan: bool,
+        #[arg(long, default_value_t = 8)] threads: usize,
     },
     /// Render a packet file to a PCM record file (validation).
     RenderPcm {
@@ -166,6 +178,23 @@ fn main() -> anyhow::Result<()> {
             render::trace::disable();
             if let Some(mut w) = s.dump.take() { w.flush()?; }
             eprintln!("rendered {secs:.1} s in {el:.2} s: {:.1}x real time, {} decoder errors", secs / el, s.errors());
+        }
+        Cmd::Subtitle { input, output, stream, format, scan, threads } => {
+            let format = match format { Some(f) => Some(subtitle::Format::parse(&f).context("format: sup, srt, ass or vtt")?), None => None };
+            let t = std::time::Instant::now();
+            let mut src = source::io::FileSource::open(&input)?;
+            let r = subtitle::resolve(&mut src, stream, format)?;
+            let file = std::fs::File::open(&input)?;
+            let stats = subtitle::Stats::default();
+            let (events, how) = match (&r.source, scan) {
+                (subtitle::Source::Cues(c), false) => (subtitle::collect_by_cues(&file, &r.head, &r.track, c, threads, &stats)?, format!("{} cues", c.len())),
+                _ => (subtitle::scan(&file, &r.head, 8 << 20, &stats, &|_| {})?.remove(&r.track.number).unwrap_or_default(), "full scan".into()),
+            };
+            let bytes = subtitle::write(&r.track, &events, r.format)?;
+            std::fs::write(&output, &bytes)?;
+            eprintln!("{} track {} ({}): {} events from {how}, {} bytes; {} reads, {} bytes read, in {:.2} s",
+                r.track.codec_id, r.track.number, r.format.name(), events.len(), bytes.len(),
+                stats.requests.load(std::sync::atomic::Ordering::Relaxed), stats.bytes.load(std::sync::atomic::Ordering::Relaxed), t.elapsed().as_secs_f64());
         }
         Cmd::RenderPcm { input, output, codec, layout, trace } => {
             let codec = pipeline::ObjectCodec::parse(&codec).context("codec: truehd or dtsx")?;
