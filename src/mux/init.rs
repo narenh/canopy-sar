@@ -15,30 +15,24 @@ pub struct Init {
     pub audio_timescale: u32,
 }
 
-/// The output channel order: FFmpeg's native order (ascending AVChannel) where the layout is a
-/// named native layout, Aether's order for 9.1.6, which goes out as a custom layout because
-/// FFmpeg's own `9.1.6` uses FLC/FRC instead of wides. Entries index Aether's channel order.
+/// The output channel order: Aether's, which is CoreAudio's order for the matching
+/// `kAudioChannelLayoutTag_Atmos_*` tag (7.1.4: L R C LFE Ls Rs Rls Rrs Vhl Vhr Ltr Rtr). It goes
+/// out as a custom FFmpeg layout, so the `chnl` box lists the speakers in that order and
+/// AVFoundation reads the track as `Atmos_7_1_4` / `Atmos_9_1_6`. FFmpeg's native order would put
+/// the rears before the sides, and FFmpeg's own `9.1.6` uses FLC/FRC instead of wides. Entries
+/// index Aether's channel order.
 pub fn output_order(layout: Layout) -> Vec<usize> {
-    let sp = layout.speakers();
-    let mut idx: Vec<usize> = (0..sp.len()).collect();
-    if layout != Layout::L916 { idx.sort_by_key(|&i| sp[i].av_channel() as i32); }
-    idx
+    (0..layout.channel_count()).collect()
 }
 
 fn set_layout(par: &mut sys::AVCodecParameters, layout: Layout) -> anyhow::Result<()> {
     let sp = layout.speakers();
     let order = output_order(layout);
     unsafe {
-        if layout == Layout::L916 {
-            let r = sys::av_channel_layout_custom_init(&mut par.ch_layout, sp.len() as i32);
-            if r < 0 { bail!("av_channel_layout_custom_init: {}", ffi::err_text(r)); }
-            for (k, &i) in order.iter().enumerate() {
-                (*par.ch_layout.u.map.add(k)).id = sp[i].av_channel();
-            }
-        } else {
-            let mask = sp.iter().fold(0u64, |m, s| m | 1u64 << (s.av_channel() as u32));
-            let r = sys::av_channel_layout_from_mask(&mut par.ch_layout, mask);
-            if r < 0 { bail!("av_channel_layout_from_mask: {}", ffi::err_text(r)); }
+        let r = sys::av_channel_layout_custom_init(&mut par.ch_layout, sp.len() as i32);
+        if r < 0 { bail!("av_channel_layout_custom_init: {}", ffi::err_text(r)); }
+        for (k, &i) in order.iter().enumerate() {
+            (*par.ch_layout.u.map.add(k)).id = sp[i].av_channel();
         }
     }
     Ok(())

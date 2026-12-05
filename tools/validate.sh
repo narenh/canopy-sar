@@ -41,9 +41,8 @@ for spec in "$@"; do
       echo "$name $codec $layout portable: $pt; $p"
     fi
     # The same track through the MP4 the server produces (rendered in one pass).
-    order=$([ "$layout" = 9.1.6 ] && echo "" || echo 0,1,2,3,6,7,4,5,8,9,10,11)
     "$SAR" render "$clip" "$WORK/$name.$layout.mp4" --audio "$index" --layout "$layout" 2>/dev/null
-    python3 "$ROOT/tools/mp4-pcm.py" "$WORK/$name.$layout.mp4" "$WORK/$name.$layout.mp4.pcmrec" "$ch" $order
+    python3 "$ROOT/tools/mp4-pcm.py" "$WORK/$name.$layout.mp4" "$WORK/$name.$layout.mp4.pcmrec" "$ch"
     m="$(python3 "$ROOT/tools/compare-span.py" "$WORK/$name.$layout.swift.pcmrec" "$WORK/$name.$layout.mp4.pcmrec" "$ch" | tail -1)" || status=1
     echo "$name $codec $layout MP4: $m"
     rm -f "$WORK/$name.$layout.mp4"
