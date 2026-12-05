@@ -26,6 +26,8 @@ pub struct Config {
     pub threads: usize,
     pub fragment_cache: usize,
     pub idle: Duration,
+    pub subtitle_cache_bytes: u64,
+    pub subtitle_dir: std::path::PathBuf,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -112,7 +114,12 @@ impl Read for Body {
     }
 }
 
-struct State { cfg: Config, entries: Mutex<HashMap<Key, Arc<Entry>>>, opening: Mutex<()> }
+struct State {
+    cfg: Config,
+    entries: Mutex<HashMap<Key, Arc<Entry>>>,
+    opening: Mutex<()>,
+    subs: crate::subserve::Subs,
+}
 
 fn header(k: &str, v: &str) -> Header { Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap() }
 
@@ -160,7 +167,8 @@ pub fn serve(cfg: Config) -> anyhow::Result<()> {
     log::info!("canopy-sar {} listening on {}{}", env!("CARGO_PKG_VERSION"), cfg.listen,
         cfg.base_url.as_deref().map(|b| format!(" (base URL {b})")).unwrap_or_default());
     let threads = cfg.threads.max(1);
-    let state = Arc::new(State { cfg, entries: Mutex::new(HashMap::new()), opening: Mutex::new(()) });
+    let subs = crate::subserve::Subs::new(cfg.subtitle_cache_bytes, cfg.subtitle_dir.clone());
+    let state = Arc::new(State { cfg, entries: Mutex::new(HashMap::new()), opening: Mutex::new(()), subs });
     let server = Arc::new(server);
     {
         let st = state.clone();
@@ -193,6 +201,7 @@ fn handle(st: &State, req: Request) {
         (Method::Get, "/healthz") => req.respond(text(200, "ok")),
         (Method::Get, "/v1/identity") | (Method::Get, "/") => req.respond(json(identity(st.cfg.base_url.as_deref()))),
         (Method::Get | Method::Head, "/v1/render.mp4") => render(st, req, &url),
+        (Method::Get | Method::Head, "/v1/subtitle") => subtitle(st, req, &url),
         _ => req.respond(text(404, "not found")),
     };
     if let Err(e) = result { log::debug!("response for {path} ended early: {e}"); }
@@ -200,9 +209,23 @@ fn handle(st: &State, req: Request) {
 
 struct Params { src: String, audio: usize, layout: Layout }
 
-fn params(st: &State, url: &str) -> Result<Params, String> {
+fn query(url: &str) -> Result<HashMap<String, String>, String> {
     let u = url::Url::parse(&format!("http://local{url}")).map_err(|e| e.to_string())?;
-    let q: HashMap<String, String> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    Ok(u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
+}
+
+fn params(st: &State, url: &str) -> Result<Params, String> {
+    let q = query(url)?;
+    let src = source_param(st, &q)?;
+    let audio = q.get("audio").ok_or("audio=<stream index> is required")?.parse().map_err(|_| "audio must be a stream index")?;
+    let layout = match q.get("layout").map(|s| s.as_str()).unwrap_or("7.1.4") {
+        "7.1.4" => Layout::L714, "9.1.6" => Layout::L916, other => return Err(format!("layout {other}: 7.1.4 or 9.1.6")),
+    };
+    Ok(Params { src, audio, layout })
+}
+
+/// The source URL from src=, or server= and part=, checked against --allow-host.
+fn source_param(st: &State, q: &HashMap<String, String>) -> Result<String, String> {
     let src = match (q.get("src"), q.get("server"), q.get("part")) {
         (Some(s), _, _) => s.clone(),
         (None, Some(base), Some(part)) => format!("{}/{}", base.trim_end_matches('/'), part.trim_start_matches('/')),
@@ -215,11 +238,7 @@ fn params(st: &State, url: &str) -> Result<Params, String> {
         || (h.starts_with('.') && host.ends_with(&h.to_ascii_lowercase()))) {
         return Err(format!("host {host} is not allowed (--allow-host)"));
     }
-    let audio = q.get("audio").ok_or("audio=<stream index> is required")?.parse().map_err(|_| "audio must be a stream index")?;
-    let layout = match q.get("layout").map(|s| s.as_str()).unwrap_or("7.1.4") {
-        "7.1.4" => Layout::L714, "9.1.6" => Layout::L916, other => return Err(format!("layout {other}: 7.1.4 or 9.1.6")),
-    };
-    Ok(Params { src, audio, layout })
+    Ok(src)
 }
 
 fn token_of(req: &Request) -> Option<String> {
@@ -265,6 +284,48 @@ fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
     };
     if r.0 >= size || r.0 > r.1 { return Err(()); }
     Ok(Some(r))
+}
+
+fn subtitle(st: &State, req: Request, url: &str) -> std::io::Result<()> {
+    let q = match query(url) { Ok(q) => q, Err(e) => return req.respond(text(400, &e)) };
+    let src = match source_param(st, &q) { Ok(s) => s, Err(e) => return req.respond(text(400, &e)) };
+    let Some(Ok(stream)) = q.get("stream").map(|s| s.parse::<usize>()) else { return req.respond(text(400, "stream=<stream index> is required")) };
+    let format = match q.get("format").map(|f| crate::subtitle::Format::parse(f)) {
+        None => None, Some(Some(f)) => Some(f), Some(None) => return req.respond(text(400, "format: sup, srt, ass or vtt")),
+    };
+    let token = token_of(&req);
+    let built = match st.subs.get(&src, stream, format, token) {
+        Ok(crate::subserve::Outcome::Ready(b)) => b,
+        Ok(crate::subserve::Outcome::Scanning(msg)) => {
+            return req.respond(text(503, &msg).with_header(header("Retry-After", "30")));
+        }
+        Ok(crate::subserve::Outcome::ScanFailed(msg)) => return req.respond(text(502, &msg)),
+        Err(e) => {
+            let status = if e.downcast_ref::<Unauthorized>().is_some() { 401 }
+                else if e.downcast_ref::<crate::subtitle::Unsupported>().is_some() { 422 }
+                else if e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some() || c.to_string().starts_with("reading ")) { 502 }
+                else { 422 };
+            log::warn!("{} subtitle stream {stream}: {e:#}", redact(&src));
+            return req.respond(text(status, &format!("{e:#}")));
+        }
+    };
+    let size = built.bytes.len() as u64;
+    let range = req.headers().iter().find(|h| h.field.equiv("Range")).map(|h| h.value.as_str().to_string());
+    let (status, first, last) = if size == 0 { (200, 0, 0) } else { match range.as_deref().map(|r| parse_range(r, size)) {
+        None | Some(Ok(None)) => (200, 0, size - 1),
+        Some(Ok(Some((a, b)))) => (206, a, b),
+        Some(Err(())) => return req.respond(text(416, "range not satisfiable").with_header(header("Content-Range", &format!("bytes */{size}")))),
+    } };
+    let body = if size == 0 { Vec::new() } else { built.bytes[first as usize..=last as usize].to_vec() };
+    let len = body.len();
+    let mut r = Response::new(StatusCode(status), Vec::new(), std::io::Cursor::new(body), Some(len), None).with_chunked_threshold(usize::MAX)
+        .with_header(header("Content-Type", built.format.content_type()))
+        .with_header(header("Accept-Ranges", "bytes"))
+        .with_header(header("ETag", &built.etag))
+        .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("Content-Disposition", &format!("inline; filename=\"stream{stream}.{}\"", built.format.name())));
+    if status == 206 { r = r.with_header(header("Content-Range", &format!("bytes {first}-{last}/{size}"))); }
+    req.respond(r)
 }
 
 fn render(st: &State, req: Request, url: &str) -> std::io::Result<()> {

@@ -6,6 +6,7 @@ mod server;
 mod session;
 mod source;
 mod subtitle;
+mod subserve;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
@@ -34,6 +35,10 @@ enum Cmd {
         #[arg(long, env = "CANOPY_SAR_FRAGMENT_CACHE", default_value_t = 6)] fragment_cache: usize,
         /// Seconds an unused output (and the token it reads with) is kept.
         #[arg(long, default_value_t = 900)] idle_secs: u64,
+        /// Megabytes of built subtitle tracks kept in memory.
+        #[arg(long, env = "CANOPY_SAR_SUBTITLE_CACHE_MB", default_value_t = 256)] subtitle_cache_mb: u64,
+        /// Where subtitle tracks read by a whole-file scan are kept (files without subtitle Cues).
+        #[arg(long, env = "CANOPY_SAR_SUBTITLE_DIR")] subtitle_dir: Option<PathBuf>,
     },
     /// Write one audio track's demuxed packets to a packet file (validation input for tools/aether-reference).
     DumpPackets { input: PathBuf, #[arg(long)] audio: usize, output: PathBuf },
@@ -112,8 +117,10 @@ fn main() -> anyhow::Result<()> {
             println!("{}", render::truehd::TrueHDDecoder::version());
             println!("dsp backend {}", render::vdsp::BACKEND);
         }
-        Cmd::Serve { listen, base_url, allow_hosts, threads, fragment_cache, idle_secs } => {
-            server::serve(server::Config { listen, base_url, allow_hosts, threads, fragment_cache, idle: std::time::Duration::from_secs(idle_secs) })?;
+        Cmd::Serve { listen, base_url, allow_hosts, threads, fragment_cache, idle_secs, subtitle_cache_mb, subtitle_dir } => {
+            let subtitle_dir = subtitle_dir.unwrap_or_else(|| std::env::temp_dir().join("canopy-sar-subtitles"));
+            server::serve(server::Config { listen, base_url, allow_hosts, threads, fragment_cache, idle: std::time::Duration::from_secs(idle_secs),
+                subtitle_cache_bytes: subtitle_cache_mb << 20, subtitle_dir })?;
         }
         Cmd::DumpPackets { input, audio, output } => {
             let mut d = source::demux::Demuxer::open(Box::new(source::io::FileSource::open(&input)?), false)?;
